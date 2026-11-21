@@ -1,0 +1,24 @@
+# Phase 1 manual QA
+
+- Dashboard identifies Dialogix and Datawizable and labels the environment as simulation-only.
+- Seeded campaign displays 100–120 combined, not per account.
+- Create a campaign with an end before its start: validation rejects it.
+- Set `target_min > target_max`: validation rejects it.
+- Disable an account: it disappears from selectable active participants and no new simulated drafts use it.
+- Generate a simulation: every draft is labeled AI-assisted and remains pending review.
+- Approve a draft, edit it, and confirm approval is revoked because the content hash changed.
+- Pause and cancel a campaign and confirm state and audit events update.
+- Metrics total equals the sum of per-account draft/approval/delivery counts.
+- Confirm no Telegram credential, login, send, or network workflow exists.
+- Anonymous access to `/api/v1/bootstrap` returns 401 while `/api/v1/health` remains public.
+- Platform Admin can create a plan, generate an access code, copy its one-time plaintext value and revoke an unused code.
+- A customer can register with a valid code; a second redemption of a one-use code is rejected.
+- A customer token cannot access `/api/v1/admin/*`.
+- Supplying a workspace ID for which the user has no membership returns 403.
+- Account count, active-campaign count and campaign-window duration are rejected when they exceed the active plan.
+- With the Telegram pilot disabled, every authorization or live-send route returns 503.
+- AI drafts differ across account personas and scheduled hours while exact prepared messages remain unchanged.
+- A simulation exceeding the accounts' combined hourly limits is rejected.
+- Pilot context sync reads at most the requested bounded limit and does not approve generated replies.
+- A pilot send fails unless the campaign is active and in-window, the group is authorized with disclosure, the account is connected, and the exact content hash is approved.
+- A second send of the same approved draft is rejected and flood waits are returned without bypass or automatic retry.

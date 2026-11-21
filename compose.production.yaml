@@ -1,0 +1,96 @@
+name: dialogix-production
+
+x-api-environment: &api-environment
+  DIALOGIX_ENV: production
+  DIALOGIX_DATABASE_URL: ${DIALOGIX_DATABASE_URL:?Set the production PostgreSQL URL}
+  DIALOGIX_CORS_ORIGINS: ${DIALOGIX_CORS_ORIGINS:?Set the HTTPS web origin}
+  DIALOGIX_ALLOWED_HOSTS: ${DIALOGIX_ALLOWED_HOSTS:?Set the API host names}
+  DIALOGIX_AUTH_SECRET: ${DIALOGIX_AUTH_SECRET:?Set a strong random secret}
+  DIALOGIX_SESSION_COOKIE_SECURE: "true"
+  DIALOGIX_TRUST_PROXY_HEADERS: "true"
+  DIALOGIX_SEED_DEMO: "false"
+  DIALOGIX_MOCK_AI: "false"
+  DIALOGIX_TELEGRAM_ENABLED: ${DIALOGIX_TELEGRAM_ENABLED:-false}
+  DIALOGIX_TELEGRAM_API_ID: ${DIALOGIX_TELEGRAM_API_ID:-}
+  DIALOGIX_TELEGRAM_API_HASH: ${DIALOGIX_TELEGRAM_API_HASH:-}
+  DIALOGIX_TELEGRAM_SESSION_KEY: ${DIALOGIX_TELEGRAM_SESSION_KEY:?Set the Telegram session encryption key}
+  RESEND_API_KEY: ${RESEND_API_KEY:?Set the Resend API key}
+  DIALOGIX_RESEND_FROM_EMAIL: ${DIALOGIX_RESEND_FROM_EMAIL:?Set a verified sender}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:?Set the OpenAI API key}
+  DIALOGIX_OPENAI_MODEL: ${DIALOGIX_OPENAI_MODEL:-gpt-6.2-astra}
+  PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:?Set the Paystack secret key}
+  PAYSTACK_PUBLIC_KEY: ${PAYSTACK_PUBLIC_KEY:?Set the Paystack public key}
+  PAYSTACK_WEBHOOK_SECRET: ${PAYSTACK_WEBHOOK_SECRET:-}
+  DIALOGIX_PUBLIC_WEB_URL: ${DIALOGIX_PUBLIC_WEB_URL:?Set the public HTTPS web URL}
+  DIALOGIX_ADMIN_NOTIFICATION_EMAIL: ${DIALOGIX_ADMIN_NOTIFICATION_EMAIL:?Set the administrator inbox}
+  DIALOGIX_OPERATIONAL_LOG_RETENTION_DAYS: ${DIALOGIX_OPERATIONAL_LOG_RETENTION_DAYS:-90}
+
+x-api-service: &api-service
+  build:
+    context: ./backend
+    dockerfile: Dockerfile
+  environment: *api-environment
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-dialogix}
+      POSTGRES_USER: ${POSTGRES_USER:-dialogix}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set the PostgreSQL password}
+    volumes:
+      - dialogix-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  dialogix-migrate:
+    <<: *api-service
+    command: ["sh", "-c", "alembic upgrade head && python -m app.seed"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  dialogix-api:
+    <<: *api-service
+    depends_on:
+      dialogix-migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8073:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; request=urllib.request.Request('http://127.0.0.1:8000/api/v1/health/ready', headers={'Host':'dialogix-api'}); urllib.request.urlopen(request, timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  dialogix-worker:
+    <<: *api-service
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      dialogix-migrate:
+        condition: service_completed_successfully
+
+  dialogix-web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_DIALOGIX_API_URL: ${DIALOGIX_PUBLIC_API_URL:?Set the public HTTPS API URL}/api/v1
+    environment:
+      NEXT_PUBLIC_DIALOGIX_API_URL: ${DIALOGIX_PUBLIC_API_URL}/api/v1
+    depends_on:
+      dialogix-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3073:3000"
+    restart: unless-stopped
+
+volumes:
+  dialogix-postgres:
+    name: dialogix-postgres

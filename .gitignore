@@ -1,0 +1,17 @@
+.env
+.env.production
+backups/
+.venv/
+__pycache__/
+*.py[cod]
+*.db
+.pytest_cache/
+.ruff_cache/
+node_modules/
+.next/
+coverage/
+dist/
+*.session
+*.session-journal
+frontend/.env.local
+

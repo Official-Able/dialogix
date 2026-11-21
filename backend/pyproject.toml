@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dialogix-api"
+version = "0.1.0"
+description = "Dialogix Phase 1 API"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi==0.163.2",
+  "uvicorn[standard]==0.54.0",
+  "sqlalchemy==2.1.9",
+  "alembic==1.20.1",
+  "pydantic-settings==2.16.3",
+  "PyJWT==2.15.1",
+  "pwdlib[argon2]==0.4.2",
+  "cryptography==45.0.7",
+  "telethon==1.46.0",
+  "resend[async]==2.54.0",
+  "openai==2.54.0",
+  "httpx==0.28.1",
+  "anyio==4.16.0",
+  "idna==3.20",
+]
+
+[project.optional-dependencies]
+dev = ["httpx>=0.28,<1", "pytest>=8.3,<9", "ruff>=0.8,<1"]
+postgres = ["psycopg[binary]>=3.2,<4"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+

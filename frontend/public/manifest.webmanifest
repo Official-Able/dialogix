@@ -1,0 +1,12 @@
+{
+  "name": "Dialogix by Datawizable",
+  "short_name": "Dialogix",
+  "description": "Intelligent Conversation Orchestration",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B1D3D",
+  "theme_color": "#0B1D3D",
+  "icons": [
+    {"src": "/dialogix-mark.png", "sizes": "any", "type": "image/png", "purpose": "any maskable"}
+  ]
+}
