@@ -29,6 +29,7 @@ x-api-service: &api-service
   build:
     context: ./backend
     dockerfile: Dockerfile
+    target: production
   environment: *api-environment
   restart: unless-stopped
 

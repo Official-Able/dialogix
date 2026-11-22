@@ -28,3 +28,5 @@ COPY tests ./tests
 USER dialogix
 CMD ["python", "-m", "pytest", "-q"]
 
+FROM runtime AS production
+
