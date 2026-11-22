@@ -9,6 +9,8 @@ depends_on = None
 
 
 def upgrade() -> None:
+    if "security_throttle_events" in sa.inspect(op.get_bind()).get_table_names():
+        return
     op.create_table(
         "security_throttle_events",
         sa.Column("id", sa.String(36), primary_key=True),

@@ -9,8 +9,10 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("campaigns", sa.Column("report_expires_at", sa.DateTime(timezone=True)))
-    op.create_index("ix_campaigns_report_expires_at", "campaigns", ["report_expires_at"])
+    columns = {item["name"] for item in sa.inspect(op.get_bind()).get_columns("campaigns")}
+    if "report_expires_at" not in columns:
+        op.add_column("campaigns", sa.Column("report_expires_at", sa.DateTime(timezone=True)))
+        op.create_index("ix_campaigns_report_expires_at", "campaigns", ["report_expires_at"])
 
 
 def downgrade() -> None:

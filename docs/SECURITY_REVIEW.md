@@ -2,7 +2,7 @@
 
 Review date: 19 November 2026
 
-Current verdict: **not approved for production payments yet.** Backend tests and both container builds pass, but PostgreSQL restore, HTTPS staging and live-provider evidence remain outstanding.
+Current verdict: **not approved for production payments yet.** All 31 backend tests (including a fresh-database migration gate) and both container builds pass, but PostgreSQL restore, HTTPS staging and live-provider evidence remain outstanding.
 
 ## Implemented controls
 
@@ -22,7 +22,7 @@ Current verdict: **not approved for production payments yet.** Backend tests and
 
 ## Open release blockers
 
-1. The backend test image passes all 30 tests and both revised non-root images build successfully. VPS staging behavior still requires validation.
+1. The backend test image passes all 31 tests, including migration from an empty database to Alembic head, and both revised non-root images build successfully. VPS staging behavior still requires validation.
 2. PostgreSQL migration and rollback have not been rehearsed.
 3. A backup has not been restored into a disposable database and validated.
 4. Paystack test-mode webhook, replay, mismatch and reconciliation scenarios have not been exercised through HTTPS.

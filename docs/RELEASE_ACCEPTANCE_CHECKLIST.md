@@ -6,7 +6,7 @@ No production payment or Telegram delivery should be enabled until every require
 
 - [x] Backend image builds without dependency conflicts (validated 21 November 2026).
 - [x] Frontend lint, typecheck and production build pass (validated 21 November 2026).
-- [x] Backend test suite passes (30 tests, 19 November 2026).
+- [x] Backend test suite passes, including a fresh-database migration to Alembic head (31 tests, 22 November 2026).
 - [ ] Migration upgrades a fresh PostgreSQL database to head.
 - [ ] Migration upgrades a representative restored database to head.
 - [ ] API, worker and web start without automatic duplicate migrations.

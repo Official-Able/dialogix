@@ -1,5 +1,6 @@
 .env
 .env.production
+.env.staging-secrets
 backups/
 .venv/
 __pycache__/
