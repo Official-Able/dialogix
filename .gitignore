@@ -6,6 +6,7 @@ backups/
 __pycache__/
 *.py[cod]
 *.db
+dialogix-customer-export.json
 .pytest_cache/
 .ruff_cache/
 node_modules/
