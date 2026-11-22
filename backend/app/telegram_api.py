@@ -64,6 +64,21 @@ def telegram_client(session: str = "") -> TelegramClient:
     return TelegramClient(StringSession(session), api_id, settings.telegram_api_hash)
 
 
+def code_delivery(sent) -> tuple[str, str]:
+    kind = type(sent.type).__name__
+    if kind == "SentCodeTypeApp":
+        return "telegram_app", "Open the official Telegram service chat inside the Telegram app on a device where this account is already signed in."
+    if kind in {"SentCodeTypeSms", "SentCodeTypeFirebaseSms", "SentCodeTypeFragmentSms", "SentCodeTypeSmsPhrase", "SentCodeTypeSmsWord"}:
+        return "sms", "Telegram selected SMS delivery. Check the phone number's text messages."
+    if kind in {"SentCodeTypeCall", "SentCodeTypeFlashCall", "SentCodeTypeMissedCall"}:
+        return "phone_call", "Telegram selected phone-call verification. Follow the incoming-call instructions."
+    if kind == "SentCodeTypeEmailCode":
+        return "email", "Telegram selected email delivery. Check the email address configured for this Telegram account."
+    if kind == "SentCodeTypeSetUpEmailRequired":
+        return "email_setup", "Telegram requires recovery-email setup before it can deliver a login code. Open Telegram and complete the requested email setup."
+    return "telegram", "Check Telegram on a device where this account is already signed in."
+
+
 @router.post("/connect/start")
 async def connect_start(data: schemas.TelegramConnectStart, ctx: WorkspaceContext = Depends(get_workspace_context), db: Session = Depends(get_db)):
     require_pilot()
@@ -77,15 +92,33 @@ async def connect_start(data: schemas.TelegramConnectStart, ctx: WorkspaceContex
     try:
         await client.connect()
         sent = await client.send_code_request(data.phone_number)
+        phone_code_hash = getattr(sent, "phone_code_hash", None)
+        if not phone_code_hash:
+            raise HTTPException(502, "Telegram did not create a usable authorization code. Open Telegram, confirm the account is active, and retry.")
+        delivery_method, delivery_hint = code_delivery(sent)
         connection_id = secrets.token_urlsafe(24)
-        payload = json.dumps({"phone": data.phone_number, "phone_code_hash": sent.phone_code_hash, "session": client.session.save()})
+        payload = json.dumps({"phone": data.phone_number, "phone_code_hash": phone_code_hash, "session": client.session.save()})
         db.add(models.TelegramAuthorizationAttempt(id=connection_id, account_id=account.id, workspace_id=ctx.workspace.id, encrypted_payload=cipher().encrypt(payload.encode()).decode(), expires_at=datetime.now(timezone.utc) + timedelta(minutes=10)))
         account.connection_state = "awaiting_code"; account.phone_masked = mask_phone(data.phone_number)
         services.audit(db, "telegram.authorization_started", "account", account.id, simulated=False)
         db.commit()
-        return {"connection_id": connection_id, "phone_masked": account.phone_masked, "expires_in_seconds": 600}
+        return {"connection_id": connection_id, "phone_masked": account.phone_masked, "expires_in_seconds": 600, "delivery_method": delivery_method, "delivery_hint": delivery_hint}
+    except errors.PhoneNumberInvalidError as exc:
+        raise HTTPException(422, "Telegram rejected this phone number. Enter it in full international format, for example +234…") from exc
+    except errors.PhoneNumberBannedError as exc:
+        raise HTTPException(403, "Telegram reports that this phone number is banned. Resolve the account status with Telegram before connecting it.") from exc
+    except errors.PhoneNumberFloodError as exc:
+        raise HTTPException(429, "Telegram has temporarily limited login attempts for this phone number. Wait before trying again.") from exc
+    except errors.ApiIdInvalidError as exc:
+        raise HTTPException(503, "Dialogix Telegram application credentials were rejected. Contact the platform administrator.") from exc
+    except errors.AuthRestartError as exc:
+        raise HTTPException(409, "Telegram restarted this authorization attempt. Wait a moment and request a new code.") from exc
     except errors.FloodWaitError as exc:
         raise HTTPException(429, f"Telegram requires waiting {exc.seconds} seconds before another authorization attempt") from exc
+    except errors.RPCError as exc:
+        raise HTTPException(502, "Telegram could not start authorization. Confirm the number and retry shortly.") from exc
+    except (ConnectionError, OSError, TimeoutError) as exc:
+        raise HTTPException(502, "Telegram is temporarily unreachable from Dialogix. Retry shortly.") from exc
     finally:
         await client.disconnect()
 
