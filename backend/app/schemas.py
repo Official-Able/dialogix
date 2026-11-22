@@ -225,6 +225,10 @@ class AdminOtpInput(BaseModel):
     code: str = Field(pattern=r"^\d{6}$")
 
 
+class AdminOtpResendInput(BaseModel):
+    challenge_id: str
+
+
 class SignupInput(LoginInput):
     display_name: str = Field(min_length=2, max_length=120)
 

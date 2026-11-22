@@ -62,6 +62,26 @@ def test_security_headers_are_present(client):
     assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
 
 
+def test_admin_otp_can_be_securely_resent_after_cooldown():
+    from fastapi.testclient import TestClient
+    from tests.conftest import app
+
+    with TestClient(app) as anonymous:
+        started = anonymous.post("/api/v1/auth/login", json={"email": "admin@example.com", "password": "AdminPassword!2026"})
+        assert started.status_code == 200
+        original_id = started.json()["challenge_id"]
+        with TestingSession() as db:
+            original = db.get(models.AdminLoginChallenge, original_id)
+            original.expires_at = datetime.now(timezone.utc) + timedelta(minutes=8)
+            db.commit()
+        resent = anonymous.post("/api/v1/auth/admin-otp/resend", json={"challenge_id": original_id})
+        assert resent.status_code == 202
+        assert resent.json()["challenge_id"] != original_id
+        with TestingSession() as db:
+            assert db.get(models.AdminLoginChallenge, original_id).consumed_at is not None
+            assert db.query(models.EmailOutbox).filter(models.EmailOutbox.subject == "Your Dialogix admin login code").count() == 2
+
+
 def test_expired_report_is_not_available(client):
     bootstrap = client.get("/api/v1/bootstrap").json()
     start = datetime.now(timezone.utc) + timedelta(hours=1)

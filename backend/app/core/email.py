@@ -95,6 +95,8 @@ async def send_payment_link_email(db: Session, user: models.User, plan: models.P
 
 async def issue_admin_login_otp(db: Session, user: models.User) -> str:
     now = datetime.now(timezone.utc)
+    for item in db.scalars(select(models.AdminLoginChallenge).where(models.AdminLoginChallenge.user_id == user.id, models.AdminLoginChallenge.consumed_at.is_(None))):
+        item.consumed_at = now
     code = f"{secrets.randbelow(1_000_000):06d}"
     challenge = models.AdminLoginChallenge(user_id=user.id, code_hash=code_hash(user.id, code), expires_at=now + timedelta(minutes=settings.admin_otp_minutes))
     db.add(challenge); db.flush()

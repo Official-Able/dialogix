@@ -111,6 +111,24 @@ def verify_admin_otp(data: schemas.AdminOtpInput, response: Response, db: Sessio
     return {"access_token": token, "token_type": "session", "user": user_payload(db, user)}
 
 
+@router.post("/admin-otp/resend", status_code=202)
+async def resend_admin_otp(data: schemas.AdminOtpResendInput, db: Session = Depends(get_db)):
+    challenge = db.get(models.AdminLoginChallenge, data.challenge_id)
+    now = datetime.now(timezone.utc)
+    if not challenge or challenge.consumed_at:
+        raise HTTPException(422, "Start a new admin sign-in to request another code")
+    expires = challenge.expires_at if challenge.expires_at.tzinfo else challenge.expires_at.replace(tzinfo=timezone.utc)
+    created_at = expires - timedelta(minutes=settings.admin_otp_minutes)
+    if created_at > now - timedelta(seconds=60):
+        raise HTTPException(429, "Please wait 60 seconds before requesting another code")
+    user = db.get(models.User, challenge.user_id)
+    if not user or not user.is_platform_admin:
+        raise HTTPException(422, "Start a new admin sign-in to request another code")
+    challenge_id = await issue_admin_login_otp(db, user)
+    db.commit()
+    return {"status": "accepted", "challenge_id": challenge_id, "email_hint": f"{user.email[:2]}***@{user.email.split('@')[-1]}"}
+
+
 @router.post("/signup", status_code=202)
 async def signup(data: schemas.SignupInput, db: Session = Depends(get_db)):
     email = data.email.strip().lower()
