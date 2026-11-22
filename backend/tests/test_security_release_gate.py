@@ -82,6 +82,22 @@ def test_admin_otp_can_be_securely_resent_after_cooldown():
             assert db.query(models.EmailOutbox).filter(models.EmailOutbox.subject == "Your Dialogix admin login code").count() == 2
 
 
+def test_login_prioritizes_workspace_with_active_subscription():
+    with TestingSession() as db:
+        user = db.query(models.User).filter(models.User.email == "owner@example.com").one()
+        empty = models.Workspace(name="Empty imported duplicate")
+        db.add(empty)
+        db.flush()
+        db.add(models.WorkspaceMembership(workspace_id=empty.id, user_id=user.id, role=models.MembershipRole.owner))
+        db.commit()
+    from fastapi.testclient import TestClient
+    from tests.conftest import app
+    with TestClient(app) as anonymous:
+        response = anonymous.post("/api/v1/auth/login", json={"email": "owner@example.com", "password": "TestPassword!2026"})
+        assert response.status_code == 200
+        assert response.json()["user"]["workspaces"][0]["subscription"]["status"] == "active"
+
+
 def test_expired_report_is_not_available(client):
     bootstrap = client.get("/api/v1/bootstrap").json()
     start = datetime.now(timezone.utc) + timedelta(hours=1)

@@ -76,9 +76,20 @@ def redeem_code(db: Session, workspace_id: str, user_id: str, raw_code: str) -> 
 def user_payload(db: Session, user: models.User) -> dict:
     memberships = list(db.scalars(select(models.WorkspaceMembership).where(models.WorkspaceMembership.user_id == user.id)))
     workspaces = []
+    now = datetime.now(timezone.utc)
     for membership in memberships:
         subscription = db.scalar(select(models.Subscription).where(models.Subscription.workspace_id == membership.workspace_id).order_by(models.Subscription.ends_at.desc()).limit(1))
         workspaces.append({"id": membership.workspace.id, "name": membership.workspace.name, "role": membership.role.value, "subscription": subscription_dict(subscription)})
+    def workspace_priority(item: dict) -> tuple[int, datetime]:
+        subscription = item["subscription"]
+        if not subscription:
+            return (0, datetime.min.replace(tzinfo=timezone.utc))
+        ends_at = subscription["ends_at"]
+        if ends_at.tzinfo is None:
+            ends_at = ends_at.replace(tzinfo=timezone.utc)
+        is_active = subscription["status"] == models.SubscriptionStatus.active.value and ends_at > now
+        return (1 if is_active else 0, ends_at)
+    workspaces.sort(key=workspace_priority, reverse=True)
     return {"id": user.id, "email": user.email, "display_name": user.display_name, "is_platform_admin": user.is_platform_admin, "workspaces": workspaces}
 
 
