@@ -7,7 +7,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from telethon import TelegramClient, errors
+from telethon import TelegramClient, errors, functions
 from telethon.sessions import StringSession
 
 from app import models, schemas, services
@@ -64,19 +64,31 @@ def telegram_client(session: str = "") -> TelegramClient:
     return TelegramClient(StringSession(session), api_id, settings.telegram_api_hash)
 
 
-def code_delivery(sent) -> tuple[str, str]:
-    kind = type(sent.type).__name__
-    if kind == "SentCodeTypeApp":
+def code_type_delivery(code_type) -> tuple[str, str]:
+    kind = type(code_type).__name__ if code_type else ""
+    if kind in {"SentCodeTypeApp", "CodeTypeApp"}:
         return "telegram_app", "Open the official Telegram service chat inside the Telegram app on a device where this account is already signed in."
-    if kind in {"SentCodeTypeSms", "SentCodeTypeFirebaseSms", "SentCodeTypeFragmentSms", "SentCodeTypeSmsPhrase", "SentCodeTypeSmsWord"}:
+    if kind in {"SentCodeTypeSms", "SentCodeTypeFirebaseSms", "SentCodeTypeFragmentSms", "SentCodeTypeSmsPhrase", "SentCodeTypeSmsWord", "CodeTypeSms", "CodeTypeFragmentSms"}:
         return "sms", "Telegram selected SMS delivery. Check the phone number's text messages."
-    if kind in {"SentCodeTypeCall", "SentCodeTypeFlashCall", "SentCodeTypeMissedCall"}:
+    if kind in {"SentCodeTypeCall", "SentCodeTypeFlashCall", "SentCodeTypeMissedCall", "CodeTypeCall", "CodeTypeFlashCall", "CodeTypeMissedCall"}:
         return "phone_call", "Telegram selected phone-call verification. Follow the incoming-call instructions."
     if kind == "SentCodeTypeEmailCode":
         return "email", "Telegram selected email delivery. Check the email address configured for this Telegram account."
     if kind == "SentCodeTypeSetUpEmailRequired":
         return "email_setup", "Telegram requires recovery-email setup before it can deliver a login code. Open Telegram and complete the requested email setup."
     return "telegram", "Check Telegram on a device where this account is already signed in."
+
+
+def code_delivery(sent) -> tuple[str, str]:
+    return code_type_delivery(getattr(sent, "type", None))
+
+
+def next_delivery(sent) -> tuple[str | None, str | None]:
+    next_type = getattr(sent, "next_type", None)
+    if not next_type:
+        return None, None
+    method, hint = code_type_delivery(next_type)
+    return method, hint
 
 
 @router.post("/connect/start")
@@ -96,13 +108,16 @@ async def connect_start(data: schemas.TelegramConnectStart, ctx: WorkspaceContex
         if not phone_code_hash:
             raise HTTPException(502, "Telegram did not create a usable authorization code. Open Telegram, confirm the account is active, and retry.")
         delivery_method, delivery_hint = code_delivery(sent)
+        next_delivery_method, next_delivery_hint = next_delivery(sent)
+        resend_wait = max(0, int(getattr(sent, "timeout", None) or 60))
+        resend_available_at = datetime.now(timezone.utc) + timedelta(seconds=resend_wait)
         connection_id = secrets.token_urlsafe(24)
-        payload = json.dumps({"phone": data.phone_number, "phone_code_hash": phone_code_hash, "session": client.session.save()})
+        payload = json.dumps({"phone": data.phone_number, "phone_code_hash": phone_code_hash, "session": client.session.save(), "resend_available_at": resend_available_at.isoformat(), "resend_count": 0})
         db.add(models.TelegramAuthorizationAttempt(id=connection_id, account_id=account.id, workspace_id=ctx.workspace.id, encrypted_payload=cipher().encrypt(payload.encode()).decode(), expires_at=datetime.now(timezone.utc) + timedelta(minutes=10)))
         account.connection_state = "awaiting_code"; account.phone_masked = mask_phone(data.phone_number)
         services.audit(db, "telegram.authorization_started", "account", account.id, simulated=False)
         db.commit()
-        return {"connection_id": connection_id, "phone_masked": account.phone_masked, "expires_in_seconds": 600, "delivery_method": delivery_method, "delivery_hint": delivery_hint}
+        return {"connection_id": connection_id, "phone_masked": account.phone_masked, "expires_in_seconds": 600, "delivery_method": delivery_method, "delivery_hint": delivery_hint, "next_delivery_method": next_delivery_method, "next_delivery_hint": next_delivery_hint, "resend_available_in_seconds": resend_wait}
     except errors.PhoneNumberInvalidError as exc:
         raise HTTPException(422, "Telegram rejected this phone number. Enter it in full international format, for example +234…") from exc
     except errors.PhoneNumberBannedError as exc:
@@ -119,6 +134,53 @@ async def connect_start(data: schemas.TelegramConnectStart, ctx: WorkspaceContex
         raise HTTPException(502, "Telegram could not start authorization. Confirm the number and retry shortly.") from exc
     except (ConnectionError, OSError, TimeoutError) as exc:
         raise HTTPException(502, "Telegram is temporarily unreachable from Dialogix. Retry shortly.") from exc
+    finally:
+        await client.disconnect()
+
+
+@router.post("/connect/resend")
+async def connect_resend(data: schemas.TelegramConnectResend, ctx: WorkspaceContext = Depends(get_workspace_context), db: Session = Depends(get_db)):
+    require_pilot()
+    attempt = db.get(models.TelegramAuthorizationAttempt, data.connection_id)
+    now = datetime.now(timezone.utc)
+    if not attempt or attempt.workspace_id != ctx.workspace.id or attempt.consumed_at or aware(attempt.expires_at) <= now:
+        raise HTTPException(410, "Authorization attempt expired; start again")
+    try:
+        pending = json.loads(cipher().decrypt(attempt.encrypted_payload.encode()).decode())
+        available_at = datetime.fromisoformat(pending["resend_available_at"])
+        available_at = aware(available_at)
+    except (InvalidToken, json.JSONDecodeError, KeyError, ValueError) as exc:
+        raise HTTPException(410, "This authorization attempt cannot be resent; start again") from exc
+    if available_at > now:
+        wait = max(1, int((available_at - now).total_seconds()) + 1)
+        raise HTTPException(429, f"Telegram allows another delivery method in {wait} seconds")
+    if int(pending.get("resend_count", 0)) >= 2:
+        raise HTTPException(429, "Telegram fallback has already been requested twice. Wait before starting a new authorization.")
+    account = account_for_workspace(db, attempt.account_id, ctx.workspace.id)
+    client = telegram_client(pending["session"])
+    try:
+        await client.connect()
+        sent = await client(functions.auth.ResendCodeRequest(pending["phone"], pending["phone_code_hash"]))
+        phone_code_hash = getattr(sent, "phone_code_hash", None)
+        if not phone_code_hash:
+            raise HTTPException(502, "Telegram did not provide another usable delivery method")
+        delivery_method, delivery_hint = code_delivery(sent)
+        next_delivery_method, next_delivery_hint = next_delivery(sent)
+        resend_wait = max(0, int(getattr(sent, "timeout", None) or 60))
+        pending.update({"phone_code_hash": phone_code_hash, "session": client.session.save(), "resend_available_at": (now + timedelta(seconds=resend_wait)).isoformat(), "resend_count": int(pending.get("resend_count", 0)) + 1})
+        attempt.encrypted_payload = cipher().encrypt(json.dumps(pending).encode()).decode()
+        attempt.expires_at = now + timedelta(minutes=10)
+        services.audit(db, "telegram.authorization_delivery_retried", "account", account.id, delivery_method=delivery_method, resend_count=pending["resend_count"])
+        db.commit()
+        return {"connection_id": attempt.id, "phone_masked": account.phone_masked, "expires_in_seconds": 600, "delivery_method": delivery_method, "delivery_hint": delivery_hint, "next_delivery_method": next_delivery_method, "next_delivery_hint": next_delivery_hint, "resend_available_in_seconds": resend_wait}
+    except errors.SendCodeUnavailableError as exc:
+        raise HTTPException(409, "Telegram has no additional delivery method available for this attempt") from exc
+    except errors.PhoneCodeExpiredError as exc:
+        raise HTTPException(410, "Telegram authorization expired; start again after the cooldown") from exc
+    except errors.FloodWaitError as exc:
+        raise HTTPException(429, f"Telegram requires waiting {exc.seconds} seconds before another delivery attempt") from exc
+    except errors.RPCError as exc:
+        raise HTTPException(502, "Telegram could not provide another delivery method. Retry after the cooldown.") from exc
     finally:
         await client.disconnect()
 

@@ -66,6 +66,10 @@ class TelegramConnectVerify(BaseModel):
     password: str | None = Field(default=None, max_length=128)
 
 
+class TelegramConnectResend(BaseModel):
+    connection_id: str
+
+
 class TelegramGroupAuthorize(BaseModel):
     account_id: str
     account_ids: list[str] = Field(default_factory=list, max_length=10)
