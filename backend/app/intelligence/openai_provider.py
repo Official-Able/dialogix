@@ -71,7 +71,7 @@ def generate_campaign_batch(topic: str, slots: list[dict], recent_context: list[
         if not body:
             raise HTTPException(502, "OpenAI returned an empty planned message")
         reply = item.get("reply_to_sequence")
-        reply = int(reply) if isinstance(reply, int) and reply < slot["sequence"] else slot.get("suggested_reply_to")
+        reply = reply if type(reply) is int and 0 < reply < slot["sequence"] else slot.get("suggested_reply_to")
         length = item.get("length_class") if item.get("length_class") in {"reaction", "micro", "short", "medium", "long"} else slot["length_class"]
         emoji = item.get("emoji_hint") if isinstance(item.get("emoji_hint"), str) and len(item["emoji_hint"]) <= 8 else slot.get("emoji_hint")
         if not slot.get("exact_body"):

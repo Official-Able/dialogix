@@ -25,7 +25,7 @@ def draft_dict(item: models.DraftMessage) -> dict:
     return {
         "id": item.id, "campaign_id": item.campaign_id, "account_id": item.account_id,
         "account_name": item.account.display_name, "body": item.body, "origin": item.origin,
-        "sequence": item.sequence, "scheduled_at_utc": item.scheduled_at_utc,
+        "sequence": item.sequence, "scheduled_at_utc": services.as_utc(item.scheduled_at_utc),
         "status": item.status, "content_hash": item.content_hash,
         "reply_to_draft_id": item.reply_to_draft_id, "length_class": item.length_class,
         "emoji_hint": item.emoji_hint,
@@ -319,9 +319,7 @@ def create_message(campaign_id: str, data: schemas.MessageCreate, ctx: Workspace
 @router.post("/campaigns/{campaign_id}/simulate", response_model=list[schemas.DraftOut])
 def simulate(campaign_id: str, data: schemas.SimulateRequest, ctx: WorkspaceContext = Depends(get_workspace_context), db: Session = Depends(get_db)):
     campaign = campaign_or_404(db, campaign_id, ctx.workspace.id)
-    requested = data.message_count or campaign.target_min
-    enforce_ai_draft_limit(db, ctx.workspace.id, requested)
-    return [draft_dict(x) for x in services.simulate(db, campaign, requested)]
+    return [draft_dict(x) for x in services.simulate(db, campaign, data.message_count)]
 
 
 @router.get("/campaigns/{campaign_id}/drafts", response_model=list[schemas.DraftOut])
@@ -333,16 +331,25 @@ def drafts(campaign_id: str, ctx: WorkspaceContext = Depends(get_workspace_conte
 def edit_draft(draft_id: str, data: schemas.DraftPatch, ctx: WorkspaceContext = Depends(get_workspace_context), db: Session = Depends(get_db)):
     item = db.get(models.DraftMessage, draft_id)
     if not item: raise HTTPException(404, "Draft not found")
-    campaign_or_404(db, item.campaign_id, ctx.workspace.id)
+    campaign = campaign_or_404(db, item.campaign_id, ctx.workspace.id)
     values = data.model_dump(exclude_unset=True)
     if "account_id" in values:
         account = db.get(models.TelegramAccount, values["account_id"])
         if not account or account.workspace_id != ctx.workspace.id or account.status != models.AccountStatus.enabled:
             raise HTTPException(422, "Selected account is unavailable")
-    if "reply_to_draft_id" in values and values["reply_to_draft_id"]:
-        parent = db.get(models.DraftMessage, values["reply_to_draft_id"])
-        if not parent or parent.campaign_id != item.campaign_id or parent.sequence >= item.sequence:
-            raise HTTPException(422, "A reply must reference an earlier message in this conversation")
+    scheduled = services.as_utc(values.get("scheduled_at_utc") or item.scheduled_at_utc)
+    if "scheduled_at_utc" in values and not services.as_utc(campaign.start_at_utc) <= scheduled <= services.as_utc(campaign.end_at_utc):
+        raise HTTPException(422, "The message time must be within the conversation window")
+    if "reply_to_draft_id" in values or "scheduled_at_utc" in values:
+        parent_id = values.get("reply_to_draft_id", item.reply_to_draft_id)
+        if parent_id:
+            parent = db.get(models.DraftMessage, parent_id)
+            if not parent or parent.campaign_id != item.campaign_id or parent.sequence >= item.sequence or services.as_utc(parent.scheduled_at_utc) > scheduled:
+                raise HTTPException(422, "Schedule the reply after its original message in this conversation")
+    if "scheduled_at_utc" in values:
+        for child in db.scalars(select(models.DraftMessage).where(models.DraftMessage.reply_to_draft_id == item.id)):
+            if services.as_utc(child.scheduled_at_utc) < scheduled:
+                raise HTTPException(422, "Move the replies first, or keep this message before them")
     for key, value in values.items():
         setattr(item, key, value)
     if "body" in values:

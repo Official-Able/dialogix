@@ -1,14 +1,20 @@
 import hashlib
 import json
-from datetime import timedelta
+import random
+from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app import models
+from app.core.entitlements import enforce_ai_draft_limit
 from app.intelligence.openai_provider import generate_campaign_batch
 from app.schemas import CampaignInput, CampaignPatch
+
+
+def as_utc(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 def content_hash(body: str) -> str:
@@ -22,7 +28,7 @@ def audit(db: Session, action: str, target_type: str, target_id: str, campaign_i
 def campaign_dict(campaign: models.Campaign) -> dict:
     return {
         "id": campaign.id, "name": campaign.name, "group_id": campaign.group_id,
-        "start_at_utc": campaign.start_at_utc, "end_at_utc": campaign.end_at_utc,
+        "start_at_utc": as_utc(campaign.start_at_utc), "end_at_utc": as_utc(campaign.end_at_utc),
         "timezone": campaign.timezone, "target_min": campaign.target_min,
         "target_max": campaign.target_max, "max_words_per_message": campaign.max_words_per_message, "state": campaign.state, "auto_delivery_enabled": campaign.auto_delivery_enabled, "version": campaign.version,
         "account_ids": [item.account_id for item in campaign.accounts],
@@ -105,7 +111,7 @@ def simulate(db: Session, campaign: models.Campaign, requested_count: int | None
     enabled = [item.account for item in campaign.accounts if item.account.status == models.AccountStatus.enabled]
     if not enabled:
         raise HTTPException(409, "Campaign has no enabled accounts")
-    count = requested_count or campaign.target_min
+    count = requested_count if requested_count is not None else random.randint(campaign.target_min, campaign.target_max)
     if count > campaign.target_max:
         raise HTTPException(422, "Simulation count cannot exceed the campaign-wide target_max")
     topics = list(db.scalars(select(models.Topic).where(models.Topic.campaign_id == campaign.id)))
@@ -114,7 +120,10 @@ def simulate(db: Session, campaign: models.Campaign, requested_count: int | None
     # exact/verbatim is locked against AI rewriting.
     exact_sources = [item for item in sources if "exact" in {tag.strip().lower() for tag in item.tags.split(",")}]
     if len(exact_sources) > count:
-        raise HTTPException(422, f"The plan contains {len(exact_sources)} exact prepared messages but the combined target is only {count}")
+        if requested_count is not None or len(exact_sources) > campaign.target_max:
+            raise HTTPException(422, "The combined target cannot fit all exact prepared messages")
+        count = random.randint(len(exact_sources), campaign.target_max)
+    enforce_ai_draft_limit(db, campaign.workspace_id, count)
     topic_statement = "\n".join(f"{item.title}: {item.prompt}" for item in topics) or "Create a useful, relevant group conversation."
     exact_source_ids = {item.id for item in exact_sources}
     adaptable_sources = [item.body for item in sources if item.id not in exact_source_ids]
@@ -124,51 +133,46 @@ def simulate(db: Session, campaign: models.Campaign, requested_count: int | None
     if duration.total_seconds() <= 0:
         raise HTTPException(422, "Campaign duration must be positive")
 
-    # Use stable, deliberately unequal weights so participation reflects roles
-    # without making every account contribute the same number of messages.
-    weights = []
-    for index, account in enumerate(enabled):
-        identity = sum(ord(char) for char in f"{account.id}:{account.persona}:{account.tone_profile}")
-        role_factor = 1.18 if index == 0 else 1.0
-        weights.append(role_factor * (0.82 + (identity % 37) / 100))
-    total_weight = sum(weights)
-    raw_quotas = [count * weight / total_weight for weight in weights]
-    quotas = [int(value) for value in raw_quotas]
-    for index in sorted(range(len(enabled)), key=lambda item: raw_quotas[item] - quotas[item], reverse=True)[:count - sum(quotas)]:
-        quotas[index] += 1
-
     db.execute(delete(models.Approval).where(models.Approval.draft_id.in_(select(models.DraftMessage.id).where(models.DraftMessage.campaign_id == campaign.id))))
     db.execute(delete(models.DraftMessage).where(models.DraftMessage.campaign_id == campaign.id))
-    remaining = {account.id: quotas[index] for index, account in enumerate(enabled)}
+    weights = {account.id: random.uniform(0.45, 1.8) for account in enabled}
+    allocated = {account.id: 0 for account in enabled}
     hourly_counts: dict[tuple[str, str], int] = {}
     slot_specs = []
     previous_account = None
     previous_scheduled = None
+    streak = 0
     for index in range(count):
         base = campaign.start_at_utc + timedelta(seconds=duration.total_seconds() * (index + 1) / (count + 1))
         spacing = duration.total_seconds() / (count + 1)
-        jitter_seed = sum(ord(char) for char in f"{campaign.id}:{index}")
-        jitter = ((jitter_seed % 41) - 20) / 100 * spacing
+        jitter = random.uniform(-0.2, 0.2) * spacing
         scheduled = base + timedelta(seconds=jitter)
         bucket = scheduled.strftime("%Y-%m-%dT%H")
-        candidates = [account for account in enabled if remaining[account.id] > 0 and hourly_counts.get((account.id, bucket), 0) < account.hourly_message_limit]
+        candidates = [account for account in enabled if hourly_counts.get((account.id, bucket), 0) < account.hourly_message_limit]
         if not candidates:
             raise HTTPException(422, "Requested plan exceeds the selected accounts' combined hourly capacity")
-        burst = previous_account in candidates and index % 11 == 6
-        account = previous_account if burst else max(candidates, key=lambda item: (remaining[item.id] / max(1, quotas[enabled.index(item)]), -hourly_counts.get((item.id, bucket), 0)))
-        if burst and previous_scheduled:
-            scheduled = min(campaign.end_at_utc - timedelta(seconds=1), previous_scheduled + timedelta(seconds=4 + jitter_seed % 15))
-            bucket = scheduled.strftime("%Y-%m-%dT%H")
-        remaining[account.id] -= 1
+        unseen = [account for account in candidates if not allocated[account.id]]
+        if unseen and count - index <= len(unseen):
+            candidates = unseen
+        elif streak >= 2 and len(candidates) > 1:
+            candidates = [account for account in candidates if account != previous_account]
+        account = random.choices(candidates, weights=[weights[item.id] for item in candidates])[0]
+        if account == previous_account and previous_scheduled:
+            follow_up = previous_scheduled + timedelta(seconds=random.uniform(4, 18))
+            if follow_up < scheduled and follow_up.strftime("%Y-%m-%dT%H") == bucket:
+                scheduled = follow_up
+        streak = streak + 1 if account == previous_account else 1
+        allocated[account.id] += 1
         hourly_counts[(account.id, bucket)] = hourly_counts.get((account.id, bucket), 0) + 1
         previous_account = account
         previous_scheduled = scheduled
-        rhythm = (jitter_seed + index) % 20
+        rhythm = random.randrange(20)
         length_class = "reaction" if rhythm < 2 else "micro" if rhythm < 7 else "short" if rhythm < 14 else "medium" if rhythm < 19 else "long"
         target_words = min(campaign.max_words_per_message, {"reaction": 1, "micro": 3, "short": 12, "medium": 36, "long": 75}[length_class])
         exact_body = exact_sources[index].body if index < len(exact_sources) else None
         emoji_choices = ["🙂", "👍", "💡", "🤔", "👏", "😄"]
-        emoji_hint = emoji_choices[(jitter_seed + index) % len(emoji_choices)] if index % 5 == 0 else None
+        emoji_hint = random.choice(emoji_choices) if rhythm < 2 or random.random() < 0.15 else None
+        reply_candidates = [slot["sequence"] for slot in slot_specs[-6:] if slot["account"] != account]
         slot_specs.append({
             "sequence": index + 1,
             "account": account,
@@ -177,7 +181,7 @@ def simulate(db: Session, campaign: models.Campaign, requested_count: int | None
             "target_words": target_words,
             "max_words": campaign.max_words_per_message,
             "exact_body": exact_body,
-            "suggested_reply_to": index if index > 0 and index % 2 == 0 else None,
+            "suggested_reply_to": random.choice(reply_candidates) if reply_candidates and random.random() < 0.45 else None,
             "emoji_hint": emoji_hint,
         })
 
@@ -221,8 +225,8 @@ def simulate(db: Session, campaign: models.Campaign, requested_count: int | None
                 draft.reply_to_draft_id = sequence_map[plan.reply_to_sequence].id
             sequence_map[slot["sequence"]] = draft
             drafts.append(draft)
-            recent_context.append(f"{slot['account'].display_name}: {plan.body}")
-    audit(db, "orchestration.generated", "campaign", campaign.id, campaign.id, count=count, combined_target=True, allocation={account.display_name: quotas[index] for index, account in enumerate(enabled)})
+            recent_context.append(f"#{slot['sequence']} {slot['account'].display_name}: {plan.body}")
+    audit(db, "orchestration.generated", "campaign", campaign.id, campaign.id, count=count, combined_target=True, allocation=allocated)
     db.commit()
     for draft in drafts:
         db.refresh(draft)

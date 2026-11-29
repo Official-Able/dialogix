@@ -447,20 +447,26 @@ async def deliver_approved_draft(db: Session, draft: models.DraftMessage, campai
     hour_start = now.replace(minute=0, second=0, microsecond=0)
     hourly = db.scalar(select(func.count()).select_from(models.PilotDelivery).where(models.PilotDelivery.account_id == account.id, models.PilotDelivery.sent_at >= hour_start)) or 0
     if hourly >= account.hourly_message_limit: raise HTTPException(409, "This account's hourly message limit has been reached")
+    reply_to = None
+    if draft.reply_to_draft_id:
+        parent_id = db.scalar(select(models.PilotDelivery.telegram_message_id).where(
+            models.PilotDelivery.draft_id == draft.reply_to_draft_id,
+            models.PilotDelivery.campaign_id == campaign.id,
+            models.PilotDelivery.outcome == "confirmed",
+        ))
+        if not parent_id:
+            raise HTTPException(409, "This reply is waiting for its original Telegram message to be delivered")
+        reply_to = int(parent_id)
+    elif draft.reply_to_event_id:
+        event = db.get(models.ConversationEvent, draft.reply_to_event_id)
+        if not event or event.group_id != group.id:
+            raise HTTPException(409, "The original Telegram message is unavailable")
+        reply_to = int(event.telegram_message_id)
     delivery = models.PilotDelivery(campaign_id=campaign.id, draft_id=draft.id, account_id=account.id, telegram_message_id=f"pending:{secrets.token_hex(16)}", outcome="sending")
     db.add(delivery); db.commit()
     client = telegram_client(encrypted_session(db, account.id))
     try:
         await client.connect()
-        reply_to = None
-        if draft.reply_to_draft_id:
-            prior_delivery = db.scalar(select(models.PilotDelivery).where(models.PilotDelivery.draft_id == draft.reply_to_draft_id, models.PilotDelivery.outcome == "confirmed"))
-            if prior_delivery:
-                reply_to = int(prior_delivery.telegram_message_id)
-        elif draft.reply_to_event_id:
-            event = db.get(models.ConversationEvent, draft.reply_to_event_id)
-            if event and event.group_id == group.id:
-                reply_to = int(event.telegram_message_id)
         # Show Telegram's standard typing state while preparing an approved
         # AI-assisted message. The duration is bounded and deterministic.
         typing_seconds = min(4.0, max(0.8, len(draft.body) / 45))
