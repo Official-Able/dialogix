@@ -1,14 +1,20 @@
 import asyncio
+import base64
 import json
 import secrets
+from io import BytesIO
 from datetime import datetime, timedelta, timezone
 
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
+import qrcode
+from qrcode.image.svg import SvgPathImage
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from telethon import TelegramClient, errors, functions
 from telethon.sessions import StringSession
+from telethon.tl.types import auth
 
 from app import models, schemas, services
 from app.core.config import settings
@@ -234,6 +240,101 @@ async def connect_verify(data: schemas.TelegramConnectVerify, ctx: WorkspaceCont
         return {"account_id": account.id, "connection_state": account.connection_state, "phone_masked": account.phone_masked}
     except errors.PhoneCodeInvalidError as exc:
         raise HTTPException(422, "Telegram verification code is invalid") from exc
+    finally:
+        await client.disconnect()
+
+
+class QrConfirmation(BaseModel):
+    connection_id: str = Field(max_length=64)
+    password: str | None = Field(default=None, max_length=128)
+
+
+@router.post("/accounts/{account_id}/qr")
+async def start_qr(account_id: str, response: Response, ctx: WorkspaceContext = Depends(get_workspace_context), db: Session = Depends(get_db)):
+    require_pilot()
+    account = account_for_workspace(db, account_id, ctx.workspace.id)
+    if account.is_simulated or account.status != models.AccountStatus.enabled or account.connection_state == "connected":
+        raise HTTPException(409, "Choose an enabled, unlinked real account profile.")
+    client = telegram_client()
+    try:
+        await client.connect()
+        login = await client.qr_login()
+        image = BytesIO()
+        qrcode.make(login.url, image_factory=SvgPathImage).save(image)
+        attempt = models.TelegramAuthorizationAttempt(
+            id=secrets.token_urlsafe(24), account_id=account.id, workspace_id=ctx.workspace.id,
+            encrypted_payload=cipher().encrypt(json.dumps({"qr_session": client.session.save()}).encode()).decode(),
+            expires_at=login.expires + timedelta(minutes=2),
+        )
+        db.add(attempt)
+        db.commit()
+        response.headers["Cache-Control"] = "no-store"
+        return {"connection_id": attempt.id, "expires_at": login.expires, "image": "data:image/svg+xml;base64," + base64.b64encode(image.getvalue()).decode()}
+    except errors.FloodWaitError as exc:
+        raise HTTPException(429, f"Telegram requires waiting {exc.seconds} seconds.") from exc
+    except (errors.RPCError, OSError) as exc:
+        raise HTTPException(502, "Telegram could not create a QR login. Try again shortly.") from exc
+    finally:
+        await client.disconnect()
+
+
+@router.post("/accounts/{account_id}/qr/confirm")
+async def confirm_qr(account_id: str, data: QrConfirmation, ctx: WorkspaceContext = Depends(get_workspace_context), db: Session = Depends(get_db)):
+    require_pilot()
+    attempt = db.get(models.TelegramAuthorizationAttempt, data.connection_id, with_for_update=True)
+    if not attempt or attempt.workspace_id != ctx.workspace.id or attempt.account_id != account_id or attempt.consumed_at or aware(attempt.expires_at) <= datetime.now(timezone.utc):
+        raise HTTPException(410, "This QR login expired. Generate a new QR code.")
+    pending = json.loads(cipher().decrypt(attempt.encrypted_payload.encode()))
+    if "qr_session" not in pending:
+        raise HTTPException(409, "Generate a QR code first.")
+    account = account_for_workspace(db, account_id, ctx.workspace.id)
+    db.refresh(account, with_for_update=True)
+    if account.is_simulated or account.status != models.AccountStatus.enabled or account.connection_state == "connected":
+        raise HTTPException(409, "Choose an enabled, unlinked real account profile.")
+    client = telegram_client(pending["qr_session"])
+    try:
+        await client.connect()
+        try:
+            if attempt.password_needed:
+                if not data.password:
+                    return {"status": "password_required"}
+                identity = await client.sign_in(password=data.password)
+            else:
+                result = await client(functions.auth.ExportLoginTokenRequest(client.api_id, client.api_hash, []))
+                if isinstance(result, auth.LoginTokenMigrateTo):
+                    # Same DC transition used by Telethon's QRLogin.wait.
+                    await client._switch_dc(result.dc_id)
+                    result = await client(functions.auth.ImportLoginTokenRequest(result.token))
+                if not isinstance(result, auth.LoginTokenSuccess):
+                    return {"status": "pending"}
+                identity = result.authorization.user
+        except errors.SessionPasswordNeededError:
+            pending["qr_session"] = client.session.save()
+            attempt.encrypted_payload = cipher().encrypt(json.dumps(pending).encode()).decode()
+            attempt.password_needed = True
+            db.commit()
+            return {"status": "password_required"}
+        identity_id = str(identity.id)
+        linked = db.scalar(select(models.TelegramAccount.id).where(models.TelegramAccount.telegram_user_id == identity_id, models.TelegramAccount.id != account.id))
+        if linked:
+            raise HTTPException(409, "This Telegram account is already linked to a Dialogix profile.")
+        count = db.scalar(select(func.count()).select_from(models.TelegramAccount).where(models.TelegramAccount.workspace_id == ctx.workspace.id, models.TelegramAccount.connection_state == "connected"))
+        if count >= 10:
+            raise HTTPException(409, "This workspace already has 10 connected accounts.")
+        db.add(models.TelegramSession(account_id=account.id, encrypted_blob=cipher().encrypt(client.session.save().encode()).decode()))
+        account.telegram_user_id = identity_id
+        account.phone_masked = mask_phone(identity.phone) if identity.phone else None
+        account.connection_state = "connected"
+        attempt.consumed_at = datetime.now(timezone.utc)
+        services.audit(db, "telegram.account_connected", "account", account.id, method="qr")
+        db.commit()
+        return {"status": "connected"}
+    except errors.PasswordHashInvalidError as exc:
+        raise HTTPException(422, "The Telegram two-step verification password is incorrect.") from exc
+    except errors.FloodWaitError as exc:
+        raise HTTPException(429, f"Telegram requires waiting {exc.seconds} seconds.") from exc
+    except (errors.RPCError, OSError) as exc:
+        raise HTTPException(502, "Telegram could not finish QR approval. Try again shortly.") from exc
     finally:
         await client.disconnect()
 

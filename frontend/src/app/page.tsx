@@ -198,7 +198,64 @@ function AccountCard({account,editing,setEditing,busy,save,act,connection,setCon
  {editing?<form className="mt-5 space-y-4 rounded-2xl bg-slate-50 p-4" onSubmit={event=>save(account,event,tones,primary)}><div className="grid gap-3 md:grid-cols-2"><label><span className="label">Display name</span><input className="input mt-1" name="display_name" defaultValue={account.display_name} required/></label><label><span className="label">Handle</span><input className="input mt-1" name="handle" defaultValue={account.handle} required/></label></div><label className="block"><span className="label">Domain, role or perspective</span><textarea className="input mt-1 min-h-24" name="persona" defaultValue={account.persona}/></label><TonePicker tones={tones} primary={primary} change={(next,nextPrimary)=>{setTones(next);setPrimary(nextPrimary)}}/><label className="block"><span className="label">Messages per hour</span><input className="input mt-1" name="hourly_message_limit" type="number" min="1" max="60" defaultValue={account.hourly_message_limit} required/><span className="mt-1 block text-xs text-slate-400">Dialogix blocks values above 60 and still enforces campaign-wide capacity.</span></label><button disabled={busy} className="btn btn-primary">{busy?"Saving…":"Save account profile"}</button></form>:<div className="mt-5 grid gap-3 md:grid-cols-[1fr_auto]"><div><p className="text-sm text-slate-500">{account.persona||"No domain role has been defined."}</p><div className="mt-3 flex flex-wrap gap-2">{initial.map((tone,index)=><span className={`rounded-full px-3 py-1 text-xs ${index===0?"bg-red-50 font-semibold text-red-800":"bg-blue-50 text-blue-800"}`} key={tone}>{index===0?"Dominant: ":""}{tone.replaceAll("_"," ")}</span>)}</div></div><div className="rounded-xl bg-slate-50 px-4 py-3 text-center"><strong className="text-2xl">{account.hourly_message_limit}</strong><p className="text-xs text-slate-400">messages/hour</p></div></div>}
  {connection?.accountId===account.id?<form onSubmit={verifyConnection} className="mt-4 space-y-3 rounded-2xl border border-blue-200 bg-blue-50 p-4"><p className="font-semibold">Verify Telegram ownership</p><p className="text-sm text-blue-800">Authorization requested for {connection.phoneMasked}.</p><p className="rounded-xl bg-white p-3 text-sm text-[#0b1d3d]"><strong>Where to find the code:</strong> {connection.deliveryHint}</p>{connection.nextDeliveryHint&&<p className="text-xs text-blue-800"><strong>Available fallback:</strong> {connection.nextDeliveryHint}</p>}<input className="input" name="code" inputMode="numeric" placeholder="Telegram verification code" required/><input className="input" name="password" type="password" placeholder="Telegram 2FA password, if enabled"/><div className="flex flex-wrap gap-2"><button disabled={busy} className="btn btn-primary flex-1">{busy?"Verifying…":"Verify and connect"}</button><button type="button" disabled={busy||clock<connection.resendAt||!connection.nextDeliveryHint} className="btn disabled:opacity-40" onClick={()=>void resendConnection(account)}>{!connection.nextDeliveryHint?"No fallback offered":clock<connection.resendAt?`Try fallback in ${Math.ceil((connection.resendAt-clock)/1000)}s`:"Try another delivery method"}</button><button type="button" className="btn" onClick={()=>setConnection(null)}>Cancel</button></div></form>:!account.is_simulated&&account.connection_state!=="connected"?<form className="mt-4 flex flex-col gap-2 rounded-2xl border border-slate-200 p-4 sm:flex-row" onSubmit={event=>{event.preventDefault();void startConnection(account,event.currentTarget)}}><input className="input flex-1" name="phone" type="tel" placeholder="+234…" required/><button disabled={busy} className="btn btn-primary">{busy?"Requesting…":"Connect securely"}</button></form>:null}
  {!account.is_simulated&&account.connection_state==="connected"&&<div className="mt-4 rounded-2xl border border-slate-200 p-4"><div className="flex flex-wrap gap-2"><button disabled={busy} className="btn btn-primary" onClick={()=>loadGroups(account)}>{busy?"Loading…":loaded?"Refresh groups":"Load Telegram groups"}</button><button disabled={busy} className="btn" onClick={()=>disconnect(account)}>Disconnect</button></div>{loaded&&groups.length===0&&<p className="mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-900">No eligible groups found.</p>}{groups.length>0&&<div className="mt-3 flex flex-col gap-2 sm:flex-row"><select className="input flex-1" id={`secure-group-${account.id}`} defaultValue=""><option value="" disabled>Select a group</option>{groups.map(group=><option value={group.telegram_chat_id} key={group.telegram_chat_id}>{group.title}</option>)}</select><button className="btn btn-primary" onClick={()=>{const select=document.getElementById(`secure-group-${account.id}`) as HTMLSelectElement;void authorizeGroup(account,select.value)}}>Authorize group</button></div>}</div>}
+ {!account.is_simulated && account.status === "enabled" && account.connection_state !== "connected" &&
+   <TelegramQrLink accountId={account.id}/>}
  </div></article>
+}
+
+type TelegramQrChallenge = {connection_id:string;expires_at:string;image:string};
+
+function TelegramQrLink({accountId}:{accountId:string}){
+ const [challenge,setChallenge]=useState<TelegramQrChallenge|null>(null);
+ const [busy,setBusy]=useState(false);
+ const [passwordRequired,setPasswordRequired]=useState(false);
+ const [message,setMessage]=useState("");
+ const endpoint=`/telegram/accounts/${accountId}/qr`;
+ async function generate(){
+   setBusy(true);
+   setChallenge(null);
+   setPasswordRequired(false);
+   setMessage("");
+   try {
+     setChallenge(await api<TelegramQrChallenge>(endpoint,{method:"POST"}));
+   } catch (error) {
+     setMessage((error as Error).message);
+   } finally {
+     setBusy(false);
+   }
+ }
+ async function confirm(event:FormEvent<HTMLFormElement>){
+   event.preventDefault();
+   if(!challenge)return;
+   const password = new FormData(event.currentTarget).get("password");
+   setBusy(true);
+   setMessage("");
+   try {
+     const result = await api<{status:string}>(endpoint+"/confirm",{
+       method:"POST",body:JSON.stringify({connection_id:challenge.connection_id,password})
+     });
+     if(result.status==="connected") window.location.reload();
+     else if(result.status==="password_required") setPasswordRequired(true);
+     else setMessage("Approval is still pending. If the QR has expired, generate a new one.");
+   } catch (error) {
+     setMessage((error as Error).message);
+   } finally {
+     setBusy(false);
+   }
+ }
+ return <section className="mt-4 space-y-3 rounded-2xl border border-slate-200 p-4">
+   <button type="button" className="btn" disabled={busy} onClick={()=>void generate()}>{challenge?"Generate new QR code":"Connect with Telegram QR"}</button>
+   {challenge&&<form onSubmit={confirm} className="space-y-3">
+     {!passwordRequired&&<>
+       <p className="text-sm">On your signed-in phone, open Telegram → Settings → Devices → Link Desktop Device. Scan this code and approve the new session.</p>
+       <Image src={challenge.image} alt="Telegram account linking QR code" width={224} height={224} unoptimized/>
+       <p className="text-xs">Scan before {new Date(challenge.expires_at).toLocaleTimeString()}.</p>
+     </>}
+     {passwordRequired&&<label className="block text-sm">Telegram two-step verification password<input className="input" name="password" type="password" required/></label>}
+     <button className="btn btn-primary" disabled={busy}>{passwordRequired?"Verify and connect":"I approved the QR login"}</button>
+   </form>}
+   {message&&<p role="status" className="text-sm">{message}</p>}
+ </section>;
 }
 
 function LivePilot({campaign,accounts,refreshDrafts}:{campaign:Campaign;accounts:Account[];refreshDrafts:()=>Promise<void>}){type Event={id:string;author_label:string;body:string;is_external:boolean;occurred_at:string};const connected=accounts.find(x=>!x.is_simulated&&x.connection_state==="connected"),[events,setEvents]=useState<Event[]>([]),[notice,setNotice]=useState("");async function sync(){if(!connected)return;try{setEvents(await api("/telegram/pilot/context/sync",{method:"POST",body:JSON.stringify({campaign_id:campaign.id,account_id:connected.id,limit:20})}));setNotice("Recent group context synced. Choose a message to prepare a reviewable reply.")}catch(e){setNotice((e as Error).message)}}async function reply(event:Event){if(!connected)return;try{await api(`/telegram/pilot/context/${event.id}/draft`,{method:"POST",body:JSON.stringify({account_id:connected.id,tone_profile:connected.tone_profile})});setNotice("Contextual reply created. Review and approve its exact content under Campaign Monitor → Individual message review.");await refreshDrafts()}catch(e){setNotice((e as Error).message)}}if(!connected)return <div className="panel p-8"><span className="badge">Restricted pilot</span><h2 className="mt-4 text-xl font-semibold">Connect one real account first</h2><p className="mt-2 text-slate-400">Open Accounts, create a real Telegram account profile, verify ownership, and authorize a private test group.</p></div>;return <div><div className="panel mb-5 flex flex-wrap items-center justify-between gap-4 p-5"><div><span className="badge">10-minute controlled test</span><h2 className="mt-2 text-xl font-semibold">Live group context</h2><p className="text-sm text-slate-400">Read up to 20 recent messages. Drafts remain unapproved until you review them.</p></div><button className="btn btn-primary" onClick={sync}>Sync recent messages</button></div>{notice&&<div className="mb-4 rounded-xl border border-blue-100 bg-blue-50 p-3 text-sm text-blue-800">{notice}</div>}<div className="space-y-3">{events.map(event=><article className="panel p-4" key={event.id}><div className="flex items-center gap-2"><strong>{event.author_label}</strong><span className="badge">{event.is_external?"External participant":"Connected account"}</span><span className="ml-auto text-xs text-slate-400">{new Date(event.occurred_at).toLocaleTimeString()}</span></div><p className="my-3 text-sm text-slate-300">{event.body}</p>{event.is_external&&<button className="btn" onClick={()=>reply(event)}>Draft a contextual reply</button>}</article>)}</div></div>}
