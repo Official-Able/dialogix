@@ -447,26 +447,50 @@ async def deliver_approved_draft(db: Session, draft: models.DraftMessage, campai
     hour_start = now.replace(minute=0, second=0, microsecond=0)
     hourly = db.scalar(select(func.count()).select_from(models.PilotDelivery).where(models.PilotDelivery.account_id == account.id, models.PilotDelivery.sent_at >= hour_start)) or 0
     if hourly >= account.hourly_message_limit: raise HTTPException(409, "This account's hourly message limit has been reached")
+    from telethon.tl.types import PeerChat
+    from telethon.utils import resolve_id
+
+    chat_id = int(group.telegram_chat_id)
+    basic_group = resolve_id(chat_id)[1] is PeerChat
     reply_to = None
+    parent_delivery = None
     if draft.reply_to_draft_id:
-        parent_id = db.scalar(select(models.PilotDelivery.telegram_message_id).where(
+        parent_delivery = db.scalar(select(models.PilotDelivery).where(
             models.PilotDelivery.draft_id == draft.reply_to_draft_id,
             models.PilotDelivery.campaign_id == campaign.id,
             models.PilotDelivery.outcome == "confirmed",
         ))
-        if not parent_id:
+        if not parent_delivery:
             raise HTTPException(409, "This reply is waiting for its original Telegram message to be delivered")
-        reply_to = int(parent_id)
+        reply_to = int(parent_delivery.telegram_message_id)
     elif draft.reply_to_event_id:
         event = db.get(models.ConversationEvent, draft.reply_to_event_id)
         if not event or event.group_id != group.id:
             raise HTTPException(409, "The original Telegram message is unavailable")
+        if basic_group:
+            raise HTTPException(409, "Imported message replies require a Telegram supergroup because basic-group message IDs are account-specific")
         reply_to = int(event.telegram_message_id)
-    delivery = models.PilotDelivery(campaign_id=campaign.id, draft_id=draft.id, account_id=account.id, telegram_message_id=f"pending:{secrets.token_hex(16)}", outcome="sending")
-    db.add(delivery); db.commit()
+    delivery = None
     client = telegram_client(encrypted_session(db, account.id))
     try:
         await client.connect()
+        if basic_group and parent_delivery and parent_delivery.account_id != account.id:
+            parent = db.get(models.DraftMessage, parent_delivery.draft_id)
+            sender = db.get(models.TelegramAccount, parent_delivery.account_id)
+            if not parent or not sender or not sender.telegram_user_id:
+                raise HTTPException(409, "The original message sender could not be verified")
+            sent_at = aware(parent_delivery.sent_at)
+            matches = []
+            async for message in client.iter_messages(chat_id, limit=100, offset_date=sent_at + timedelta(seconds=60)):
+                if message.date < sent_at - timedelta(seconds=10):
+                    break
+                if str(message.sender_id) == sender.telegram_user_id and message.raw_text == parent.body:
+                    matches.append(message.id)
+            if len(matches) != 1:
+                raise HTTPException(409, "Telegram reply target could not be uniquely matched in the sending account's history")
+            reply_to = matches[0]
+        delivery = models.PilotDelivery(campaign_id=campaign.id, draft_id=draft.id, account_id=account.id, telegram_message_id=f"pending:{secrets.token_hex(16)}", outcome="sending")
+        db.add(delivery); db.commit()
         # Show Telegram's standard typing state while preparing an approved
         # AI-assisted message. The duration is bounded and deterministic.
         typing_seconds = min(4.0, max(0.8, len(draft.body) / 45))
@@ -477,9 +501,14 @@ async def deliver_approved_draft(db: Session, draft: models.DraftMessage, campai
         services.audit(db, "telegram.pilot_message_sent", "draft", draft.id, campaign.id, telegram_message_id=str(sent.id)); db.commit()
         return {"status": "sent", "telegram_message_id": str(sent.id), "campaign_delivered": delivered + 1, "campaign_target_max": campaign.target_max}
     except errors.FloodWaitError as exc:
-        db.delete(delivery); db.commit()
+        if delivery is not None:
+            db.delete(delivery); db.commit()
         raise HTTPException(429, f"Telegram flood wait: retry after {exc.seconds} seconds") from exc
+    except HTTPException:
+        raise
     except Exception as exc:
+        if delivery is None:
+            raise HTTPException(502, "Telegram could not prepare the message for delivery") from exc
         delivery.outcome = "ambiguous"; db.commit()
         raise HTTPException(502, "Telegram outcome is uncertain. Sending is blocked until this delivery is reconciled manually.") from exc
     finally:

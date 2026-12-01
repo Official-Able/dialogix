@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app import models, schemas, services
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.entitlements import active_subscription, enforce_account_limit, enforce_ai_draft_limit, enforce_campaign_limits, require_workspace_entitlement
+from app.core.entitlements import active_subscription, enforce_account_limit, enforce_campaign_limits, require_workspace_entitlement
 from app.core.security import WorkspaceContext, enforce_workspace_role, get_current_user, get_workspace_context
 
 health_router = APIRouter(prefix="/api/v1")
@@ -148,6 +148,8 @@ def campaigns(ctx: WorkspaceContext = Depends(get_workspace_context), db: Sessio
 
 @router.post("/campaigns", response_model=schemas.CampaignOut, status_code=201)
 def create_campaign(data: schemas.CampaignInput, ctx: WorkspaceContext = Depends(get_workspace_context), db: Session = Depends(get_db)):
+    if services.as_utc(data.start_at_utc) <= datetime.now(timezone.utc):
+        raise HTTPException(422, "Choose a start time in the future")
     enforce_campaign_limits(db, ctx.workspace.id, data.start_at_utc, data.end_at_utc, data.target_max)
     group = db.get(models.TelegramGroup, data.group_id)
     if not group or group.workspace_id != ctx.workspace.id:
@@ -190,6 +192,8 @@ def approve_all_and_schedule(campaign_id: str, ctx: WorkspaceContext = Depends(g
     end_at = campaign.end_at_utc if campaign.end_at_utc.tzinfo else campaign.end_at_utc.replace(tzinfo=timezone.utc)
     if datetime.now(timezone.utc) >= end_at:
         raise HTTPException(409, "This campaign window has ended. Adjust its timing or create a new conversation before starting delivery")
+    if services.as_utc(campaign.start_at_utc) <= datetime.now(timezone.utc):
+        raise HTTPException(409, "The start time has passed. Reuse the saved preview with a new time before scheduling")
     if campaign.state not in {models.CampaignState.draft, models.CampaignState.ready, models.CampaignState.active}:
         raise HTTPException(409, f"Campaign cannot be scheduled from {campaign.state.value}")
     drafts = list(db.scalars(select(models.DraftMessage).where(models.DraftMessage.campaign_id == campaign.id).order_by(models.DraftMessage.sequence)))
@@ -258,6 +262,8 @@ def reschedule_campaign(campaign_id: str, data: schemas.CampaignReschedule, ctx:
     old_end = source.end_at_utc if source.end_at_utc.tzinfo else source.end_at_utc.replace(tzinfo=timezone.utc)
     new_start = data.start_at_utc if data.start_at_utc.tzinfo else data.start_at_utc.replace(tzinfo=timezone.utc)
     new_end = data.end_at_utc if data.end_at_utc.tzinfo else data.end_at_utc.replace(tzinfo=timezone.utc)
+    if new_start <= datetime.now(timezone.utc):
+        raise HTTPException(422, "Choose a reschedule start time in the future")
     old_seconds = max(1.0, (old_end - old_start).total_seconds())
     new_seconds = (new_end - new_start).total_seconds()
     campaign = models.Campaign(workspace_id=source.workspace_id, group_id=source.group_id, name=f"{source.name} (rescheduled)", start_at_utc=data.start_at_utc, end_at_utc=data.end_at_utc, timezone=source.timezone, target_min=source.target_min, target_max=source.target_max, max_words_per_message=source.max_words_per_message, state=models.CampaignState.draft, auto_delivery_enabled=False)
@@ -269,10 +275,16 @@ def reschedule_campaign(campaign_id: str, data: schemas.CampaignReschedule, ctx:
         db.add(models.SourceMessage(campaign_id=campaign.id, body=message.body, editable=message.editable, tags=message.tags))
     mapping: dict[str, models.DraftMessage] = {}
     originals = list(db.scalars(select(models.DraftMessage).where(models.DraftMessage.campaign_id == source.id).order_by(models.DraftMessage.sequence)))
+    hourly_counts: dict[tuple[str, datetime], int] = {}
     for original in originals:
         scheduled = original.scheduled_at_utc if original.scheduled_at_utc.tzinfo else original.scheduled_at_utc.replace(tzinfo=timezone.utc)
         progress = min(1.0, max(0.0, (scheduled - old_start).total_seconds() / old_seconds))
-        copy = models.DraftMessage(campaign_id=campaign.id, account_id=original.account_id, body=original.body, origin=original.origin, context_version=original.context_version, sequence=original.sequence, scheduled_at_utc=new_start + timedelta(seconds=new_seconds * progress), status=models.DraftStatus.pending, content_hash=original.content_hash, length_class=original.length_class, emoji_hint=original.emoji_hint)
+        new_time = new_start + timedelta(seconds=new_seconds * progress)
+        bucket = (original.account_id, services.as_utc(new_time).replace(minute=0, second=0, microsecond=0))
+        hourly_counts[bucket] = hourly_counts.get(bucket, 0) + 1
+        if hourly_counts[bucket] > original.account.hourly_message_limit:
+            raise HTTPException(422, "The saved plan exceeds an account's hourly limit at the new times. Choose a wider or different window")
+        copy = models.DraftMessage(campaign_id=campaign.id, account_id=original.account_id, body=original.body, origin=original.origin, context_version=original.context_version, sequence=original.sequence, scheduled_at_utc=new_time, status=models.DraftStatus.pending, content_hash=original.content_hash, length_class=original.length_class, emoji_hint=original.emoji_hint, reply_to_event_id=original.reply_to_event_id)
         db.add(copy); db.flush(); mapping[original.id] = copy
     for original in originals:
         if original.reply_to_draft_id and original.reply_to_draft_id in mapping:
@@ -316,10 +328,35 @@ def create_message(campaign_id: str, data: schemas.MessageCreate, ctx: Workspace
     campaign_or_404(db, campaign_id, ctx.workspace.id); item = models.SourceMessage(campaign_id=campaign_id, **data.model_dump()); db.add(item); db.flush(); services.audit(db, "message.created", "source_message", item.id, campaign_id, editable=item.editable); db.commit(); db.refresh(item); return item
 
 
+@router.get("/campaigns/{campaign_id}/saved-match")
+def saved_campaign_match(campaign_id: str, ctx: WorkspaceContext = Depends(get_workspace_context), db: Session = Depends(get_db)):
+    campaign = campaign_or_404(db, campaign_id, ctx.workspace.id)
+
+    def inputs(plan_id: str):
+        topics = db.execute(select(models.Topic.title, models.Topic.prompt).where(models.Topic.campaign_id == plan_id)).all()
+        messages = db.execute(select(models.SourceMessage.body, models.SourceMessage.tags, models.SourceMessage.editable).where(models.SourceMessage.campaign_id == plan_id)).all()
+        return sorted(topics), sorted(messages)
+
+    def participants(plan):
+        return {entry.account_id for entry in plan.accounts}
+
+    candidates = db.scalars(select(models.Campaign).where(
+        models.Campaign.workspace_id == campaign.workspace_id, models.Campaign.group_id == campaign.group_id,
+        models.Campaign.id != campaign.id, models.Campaign.target_min == campaign.target_min,
+        models.Campaign.target_max == campaign.target_max, models.Campaign.max_words_per_message == campaign.max_words_per_message,
+        select(models.DraftMessage.id).where(models.DraftMessage.campaign_id == models.Campaign.id).exists(),
+    ).order_by(models.Campaign.created_at.desc()).limit(30))
+    expected = inputs(campaign.id)
+    for candidate in candidates:
+        if participants(candidate) == participants(campaign) and inputs(candidate.id) == expected:
+            return {"campaign": services.campaign_dict(candidate)}
+    return {"campaign": None}
+
+
 @router.post("/campaigns/{campaign_id}/simulate", response_model=list[schemas.DraftOut])
 def simulate(campaign_id: str, data: schemas.SimulateRequest, ctx: WorkspaceContext = Depends(get_workspace_context), db: Session = Depends(get_db)):
     campaign = campaign_or_404(db, campaign_id, ctx.workspace.id)
-    return [draft_dict(x) for x in services.simulate(db, campaign, data.message_count)]
+    return [draft_dict(x) for x in services.simulate(db, campaign, data.message_count, data.use_group_history)]
 
 
 @router.get("/campaigns/{campaign_id}/drafts", response_model=list[schemas.DraftOut])

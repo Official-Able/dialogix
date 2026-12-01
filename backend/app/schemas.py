@@ -193,6 +193,7 @@ class MessageOut(MessageCreate, ORMModel):
 
 class SimulateRequest(BaseModel):
     message_count: int | None = Field(default=None, ge=1, le=10000)
+    use_group_history: bool = False
 
 
 class DraftPatch(BaseModel):

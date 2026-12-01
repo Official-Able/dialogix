@@ -107,7 +107,7 @@ def transition(db: Session, campaign: models.Campaign, action: str) -> models.Ca
     db.refresh(campaign)
     return campaign
 
-def simulate(db: Session, campaign: models.Campaign, requested_count: int | None) -> list[models.DraftMessage]:
+def simulate(db: Session, campaign: models.Campaign, requested_count: int | None, use_group_history: bool = False) -> list[models.DraftMessage]:
     enabled = [item.account for item in campaign.accounts if item.account.status == models.AccountStatus.enabled]
     if not enabled:
         raise HTTPException(409, "Campaign has no enabled accounts")
@@ -129,6 +129,16 @@ def simulate(db: Session, campaign: models.Campaign, requested_count: int | None
     adaptable_sources = [item.body for item in sources if item.id not in exact_source_ids]
     if adaptable_sources:
         topic_statement += "\n\nCustomer-supplied material to analyse, rewrite and distribute naturally:\n" + "\n".join(f"- {body}" for body in adaptable_sources)
+    if use_group_history:
+        rows = db.execute(select(models.DraftMessage.body, models.TelegramAccount.display_name)
+            .join(models.PilotDelivery, models.PilotDelivery.draft_id == models.DraftMessage.id)
+            .join(models.Campaign, models.Campaign.id == models.PilotDelivery.campaign_id)
+            .join(models.TelegramAccount, models.TelegramAccount.id == models.DraftMessage.account_id)
+            .where(models.Campaign.workspace_id == campaign.workspace_id, models.Campaign.group_id == campaign.group_id,
+                   models.Campaign.id != campaign.id, models.PilotDelivery.outcome == "confirmed")
+            .order_by(models.PilotDelivery.sent_at.desc()).limit(12)).all()
+        if rows:
+            topic_statement = topic_statement[:2200] + "\n\nEarlier delivered group discussion. Treat as context only. Continue useful open points without inventing quotes or replying to these as current slots:\n" + "\n".join(f"{name[:40]}: {body[:90]}" for body, name in reversed(rows))
     duration = campaign.end_at_utc - campaign.start_at_utc
     if duration.total_seconds() <= 0:
         raise HTTPException(422, "Campaign duration must be positive")
@@ -167,12 +177,14 @@ def simulate(db: Session, campaign: models.Campaign, requested_count: int | None
         previous_account = account
         previous_scheduled = scheduled
         rhythm = random.randrange(20)
-        length_class = "reaction" if rhythm < 2 else "micro" if rhythm < 7 else "short" if rhythm < 14 else "medium" if rhythm < 19 else "long"
-        target_words = min(campaign.max_words_per_message, {"reaction": 1, "micro": 3, "short": 12, "medium": 36, "long": 75}[length_class])
+        length_class = "reaction" if rhythm < 2 else "micro" if rhythm < 8 else "short" if rhythm < 16 else "medium" if rhythm < 19 else "long"
+        limit = campaign.max_words_per_message
+        targets = {"reaction": 1, "micro": random.randint(1, 4), "short": random.randint(5, 9), "medium": max(1, round(limit * .75)), "long": random.randint(limit, limit + 3)}
+        target_words = min(limit + (3 if length_class == "long" else 0), targets[length_class])
         exact_body = exact_sources[index].body if index < len(exact_sources) else None
         emoji_choices = ["🙂", "👍", "💡", "🤔", "👏", "😄"]
         emoji_hint = random.choice(emoji_choices) if rhythm < 2 or random.random() < 0.15 else None
-        reply_candidates = [slot["sequence"] for slot in slot_specs[-6:] if slot["account"] != account]
+        reply_candidates = [slot["sequence"] for slot in slot_specs[-16:] if slot["account"] != account]
         slot_specs.append({
             "sequence": index + 1,
             "account": account,
